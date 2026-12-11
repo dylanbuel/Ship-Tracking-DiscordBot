@@ -29,50 +29,64 @@ def getconfig():
 def getdiscordtimestamp():
     return f"<t:{round(time.time())}:f>"
 
-async def connect_ais_stream(config):
-
+async def run_bot(config):
     print("Setting up Discord webhooks")
     startup_message = "# Where is Capy \n"
     pos_printtext = "Waiting for PositionReport"
     static_printtext = "Waiting for ShipStaticData"
     text_print = startup_message + pos_printtext + "\n" + static_printtext
+    
     discord_webhook = DiscordWebhook(url=config["WEB_HOOK"], content=text_print)
     discord_webhook.execute()
 
-    async with websockets.connect("wss://stream.aisstream.io/v0/stream") as websocket:
-        subscribe_message = {"APIKey": config["API_KEY"],  # Required !
-                             "BoundingBoxes": [[[-90, -180], [90, 180]]], # Required!
-                             "FiltersShipMMSI": config["SHIP_MMSI"], # Optional!
-                            }
+    retry_delay = 1
+    max_delay = 300
 
-        subscribe_message_json = json.dumps(subscribe_message)
-        print("Waiting for message")
-        await websocket.send(subscribe_message_json)
+    while True:
+        try:
+            print(f"Connecting to AIS stream...")
+            async with websockets.connect("wss://stream.aisstream.io/v0/stream") as websocket:
+                print("Connected successfully!")
+                retry_delay = 1  # Reset delay on successful connection
+                
+                subscribe_message = {
+                    "APIKey": config["API_KEY"],
+                    "BoundingBoxes": [[[-90, -180], [90, 180]]],
+                    "FiltersShipMMSI": config["SHIP_MMSI"],
+                }
 
-        async for message_json in websocket:
-            message = json.loads(message_json)
-            message_type = message["MessageType"]
-            
-            if message_type == "PositionReport":
-                # the message parameter contains a key of the message type which contains the message itself
-                ais_message = message['Message']['PositionReport']
-                pos_printtext = f"{getdiscordtimestamp()} **ShipId:** {ais_message['UserID']} **Status:** {AIS_NAV_STATUS[ais_message['NavigationalStatus']]} **Latitude:** {ais_message['Latitude']} **Longitude:** {ais_message['Longitude']}"
-                print(pos_printtext)
-                pos_printtext = pos_printtext + "\n" + f"https://www.google.com/maps/place/@{ais_message['Latitude']},{ais_message['Longitude']},12.96z"
-            elif message_type == "ShipStaticData":
-                ais_message = message['Message']['ShipStaticData']
-                static_printtext = f"{getdiscordtimestamp()} **Name:** {ais_message['Name']} **Destination:** {ais_message['Destination']} **ETA:** {ais_message['Eta']['Month']}/{ais_message['Eta']['Day']} {ais_message['Eta']['Hour']:02d}:{ais_message['Eta']['Minute']:02d}"
-                print(static_printtext)
-            else:
-                other_printtext = message
-                print(other_printtext)
-            
-            text_print = startup_message + pos_printtext + "\n" + static_printtext
-            discord_webhook.content = text_print
-            discord_webhook.edit()
+                await websocket.send(json.dumps(subscribe_message))
+                print("Subscription message sent. Waiting for data...")
 
+                async for message_json in websocket:
+                    message = json.loads(message_json)
+                    message_type = message.get("MessageType")
 
+                    if message_type == "PositionReport":
+                        ais_message = message['Message']['PositionReport']
+                        pos_printtext = f"{getdiscordtimestamp()} **ShipId:** {ais_message['UserID']} **Status:** {AIS_NAV_STATUS[ais_message['NavigationalStatus']]} **Latitude:** {ais_message['Latitude']} **Longitude:** {ais_message['Longitude']}"
+                        print(pos_printtext)
+                        pos_printtext = pos_printtext + "\n" + f"https://www.google.com/maps/place/@{ais_message['Latitude']},{ais_message['Longitude']},12.96z"
+                    elif message_type == "ShipStaticData":
+                        ais_message = message['Message']['ShipStaticData']
+                        static_printtext = f"{getdiscordtimestamp()} **Name:** {ais_message['Name']} **Destination:** {ais_message['Destination']} **ETA:** {ais_message['Eta']['Month']}/{ais_message['Eta']['Day']} {ais_message['Eta']['Hour']:02d}:{ais_message['Eta']['Minute']:02d}"
+                        print(static_printtext)
+                    else:
+                        print(f"Received other message: {message}")
+
+                    text_print = startup_message + pos_printtext + "\n" + static_printtext
+                    discord_webhook.content = text_print
+                    discord_webhook.edit()
+
+        except (websockets.exceptions.ConnectionClosed, OSError, Exception) as e:
+            print(f"Connection error: {e}")
+            print(f"Retrying in {retry_delay} seconds...")
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, max_delay)
 
 if __name__ == "__main__":
     config = getconfig()
-    asyncio.run(asyncio.run(connect_ais_stream(config)))
+    try:
+        asyncio.run(run_bot(config))
+    except KeyboardInterrupt:
+        print("\nBot stopped by user.")
